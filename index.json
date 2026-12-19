@@ -2,8 +2,8 @@
   {
     "name": "包子漫画 (yyya)",
     "key": "baozi",
-    "version": "1.6.4",
+    "version": "1.7.0",
     "fileName": "sources/baozi.js",
-    "description": "包子漫画漫画源"
+    "description": "包子漫画漫画源（含 s1/s2 CDN 直连修复、缩略图失败恢复、Bangumi 跨站只读短评）"
   }
 ]

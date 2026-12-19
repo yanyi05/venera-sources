@@ -6,7 +6,7 @@ class BaozimhWww extends ComicSource {
   // 保留已有 key，更新后继续使用原来的历史、收藏和设置
   key = "baozi";
 
-  version = "1.6.4";
+  version = "1.7.0";
 
   minAppVersion = "1.6.0";
 
@@ -73,6 +73,11 @@ class BaozimhWww extends ComicSource {
       title: "自动移除图片内横幅（实验，需阅读器通用裁切接口）",
       type: "switch",
       default: false,
+    },
+    bangumi_comments: {
+      title: "显示 Bangumi 同名漫画短评（只读，跨站匹配）",
+      type: "switch",
+      default: true,
     },
     banner_cleanup_help: {
       title: "横幅裁切说明",
@@ -238,23 +243,41 @@ class BaozimhWww extends ComicSource {
   }
 
   /**
-   * 缩略图配置必须保持同步且不携带 onLoadFailed 回调。
-   * Venera Next 当前不支持缩略图失败回调;携带闭包可能在下载封面时触发已关闭的 JS scope。
+   * 缩略图配置必须保持同步（不能为 async），且不支持 modifyImage。
+   * VeneraNext 1.20.0+ 支持最多 2 次有界 onLoadFailed 失败恢复。
    */
-  thumbnailLoadConfig(url) {
+  thumbnailLoadConfig(url, candidateIndex = 0) {
     const targetUrl = String(url || "");
-    const headers = this.siteHeaders(targetUrl, { forImage: true });
-    if (this.isBaoziImageHost(this.requestHost(targetUrl))) {
-      headers.Referer = this.baseUrl + "/";
+    const originalHost = this.requestHost(targetUrl);
+    if (!this.isBaoziImageHost(originalHost)) return { url: targetUrl };
+    const match = targetUrl.match(/^(https?:\/\/)([^/?#]+)([^?#]*)([?#].*)?$/i);
+    const pathAndQuery = match ? (match[3] || "/") + (match[4] || "") : "";
+    const candidates = [];
+    const addHost = (host) => {
+      host = String(host || "").trim().toLowerCase();
+      if (!host || candidates.some((item) => item.host === host)) return;
+      candidates.push({ host, url: match ? `${match[1]}${host}${pathAndQuery}` : targetUrl });
+    };
+    addHost(originalHost);
+    for (const host of ["static-tw.baozimh.com", "as.baozimh.com", "as-rsa1-usla.baozicdn.com"]) {
+      addHost(host);
     }
-    const config = { url: targetUrl };
-    if (Object.keys(headers).length > 0) config.headers = headers;
+    const index = Math.max(0, Math.min(candidates.length - 1, candidateIndex || 0));
+    const target = candidates[index];
+    const headers = this.siteHeaders(target.url, { forImage: true });
+    headers.Referer = this.baseUrl + "/";
+    const config = { url: target.url, headers };
+    if (index + 1 < candidates.length && index < 2) {
+      config.onLoadFailed = () => this.thumbnailLoadConfig(url, index + 1);
+    }
     return config;
   }
 
   imageLoadConfig(url, candidateIndex = 0) {
     const match = String(url || "").match(/^(https?:\/\/)([^/?#]+)([^?#]*)([?#].*)?$/i);
     const originalHost = match ? match[2].toLowerCase() : "";
+    // 非包子图床（如 Bangumi 评论头像）不附带包子请求头，也不回退到包子 CDN。
+    if (!this.isBaoziImageHost(originalHost)) return { url: String(url || "") };
     const pathAndQuery = match ? (match[3] || "/") + (match[4] || "") : "";
     const candidates = [];
     const addHost = (host) => {
@@ -973,8 +996,84 @@ class BaozimhWww extends ComicSource {
           chapters: chapterCount > 0 ? chapters : null,
           recommend: recommend,
           updateTime: updateDate,
+          // 供 loadComments 读取作品标题匹配 Bangumi 同名公开短评（不在详情加载时联网）。
+          subId: JSON.stringify({ title: title, author: author }),
         });
       });
+    },
+
+    loadComments: async (comicId, subId, page, replyTo) => {
+      if (replyTo) return { comments: [], maxPage: 1 };
+      const enabled = this.loadSetting("bangumi_comments");
+      if (enabled === false || enabled === "false") {
+        return { comments: [], maxPage: 1 };
+      }
+      const pageNum = Math.max(1, Number(page) || 1);
+      const limit = 20;
+      const offset = (pageNum - 1) * limit;
+      let meta = {};
+      try {
+        if (typeof subId === "string" && subId.trim().startsWith("{")) {
+          meta = JSON.parse(subId);
+        }
+      } catch (_) {}
+      const rawTitle = String(meta.title || "").trim();
+      const subject = await this.resolveBangumiSubject(comicId, rawTitle);
+      if (!subject) {
+        if (pageNum > 1) return { comments: [], maxPage: 1 };
+        const text = rawTitle
+          ? `未在 Bangumi 匹配到可靠的同名漫画「${rawTitle}」，暂不展示跨站短评。`
+          : "请重新打开漫画详情页后再查看 Bangumi 跨站短评。";
+        return { comments: [this.makeComment("Bangumi 跨站短评（只读）", text)], maxPage: 1 };
+      }
+      const headers = { "User-Agent": "yanyi05/venera-sources (baozi-source)" };
+      const res = await Network.get(
+        `https://next.bgm.tv/p1/subjects/${subject.id}/comments?limit=${limit}&offset=${offset}`,
+        headers
+      );
+      if (Number(res.status) !== 200) {
+        throw `Bangumi 短评请求失败 (HTTP ${res.status})`;
+      }
+      let json;
+      try {
+        json = JSON.parse(res.body);
+      } catch (_) {
+        throw "Bangumi 返回的数据不是有效的 JSON";
+      }
+      const total = Math.max(0, Number(json.total) || 0);
+      const maxPage = Math.max(1, Math.ceil(total / limit));
+      const comments = [];
+      if (pageNum === 1) {
+        const displayName = subject.name_cn || subject.name || rawTitle;
+        const scorePart = subject.score ? ` · 评分 ${subject.score}` : "";
+        const countPart = subject.total ? `（${subject.total} 人评分）` : "";
+        const summary = `来自 Bangumi「${displayName}」${scorePart}${countPart} · 共 ${total} 条公开短评（只读，不支持站内发评）`;
+        comments.push(this.makeComment(
+          "Bangumi 跨站短评（只读）",
+          summary,
+          { link: `https://bgm.tv/subject/${subject.id}` }
+        ));
+      }
+      for (const item of Array.isArray(json.data) ? json.data : []) {
+        const body = String(item && item.comment || "").trim();
+        if (!body) continue;
+        const user = (item && item.user) || {};
+        const name = String(user.nickname || user.username || "Bangumi 用户");
+        const avatarRaw = user.avatar && (user.avatar.medium || user.avatar.small || user.avatar.large);
+        const avatar = typeof avatarRaw === "string" && /^https?:\/\//i.test(avatarRaw) ? avatarRaw : null;
+        const ts = Number(item.updatedAt);
+        const dateStr = Number.isFinite(ts) && ts > 0
+          ? new Date(ts * 1000).toISOString().slice(0, 10)
+          : "";
+        const rate = Number(item.rate);
+        const time = [dateStr, rate > 0 ? `评分 ${rate}/10` : ""].filter(Boolean).join(" · ") || null;
+        comments.push(this.makeComment(name, body, {
+          id: item.id != null ? String(item.id) : null,
+          avatar: avatar,
+          time: time,
+        }));
+      }
+      return { comments: comments, maxPage: maxPage };
     },
 
     loadEp: async (comicId, epId) => {
@@ -983,13 +1082,18 @@ class BaozimhWww extends ComicSource {
       const cdn = this.loadSetting("cdn_domains") ?? "";
       const quality = this.loadSetting("image_quality") ?? "/w640";
 
-      // 图片地址改写:替换 CDN 域名并附加画质路径
+      // 图片地址改写:保留带签名的参数地址；无自定义 CDN 时避开易跳转失败的 s1/s2 节点。
       const rewrite = (imgUrl) => {
+        if (/[?#]/.test(imgUrl)) return imgUrl;
         const match = imgUrl.match(
           /^(https?:\/\/)?([^/\s:]+)(:\d+)?(\/[a-z]comic\/.*)/
         );
         if (!match) return imgUrl;
-        const domain = cdn === "" ? match[2] : cdn;
+        const rotatingCdn = /^s[12]\.(?:baozicdn\.com|bzcdn\.net)$/i.test(match[2]);
+        const defaultDomain = rotatingCdn && match[4].startsWith("/scomic/")
+          ? "as.baozimh.com"
+          : match[2];
+        const domain = cdn === "" ? defaultDomain : cdn;
         return `${match[1] || "https://"}${domain}${quality}${match[4]}`;
       };
 
@@ -1060,6 +1164,137 @@ class BaozimhWww extends ComicSource {
       },
     },
   };
+
+  supportsStructuredComments() {
+    try {
+      const m = String((typeof APP !== "undefined" && APP.version) || "").match(/^(\d+)\.(\d+)/);
+      return m ? (Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 20)) : false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  escapeCommentHtml(text) {
+    return String(text || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  makeComment(userName, text, opts = {}) {
+    const cleanText = String(text || "");
+    const content = this.supportsStructuredComments()
+      ? [opts.link ? { type: "text", text: cleanText, link: opts.link } : { type: "text", text: cleanText }]
+      : (opts.link ? `${this.escapeCommentHtml(cleanText)} ${opts.link}` : this.escapeCommentHtml(cleanText));
+    return new Comment({
+      id: opts.id ?? null,
+      userName: userName,
+      avatar: opts.avatar ?? null,
+      time: opts.time ?? null,
+      content: content,
+    });
+  }
+
+  normalizeTitleForMatch(text) {
+    return String(text || "")
+      .toLowerCase()
+      .replace(/[\(（\[【].*?[\)）\]】]/g, "")
+      .replace(/[\s\-_:：·・、，,。.!！?？~～"'`’‘”“]+/g, "")
+      .trim();
+  }
+
+  async resolveBangumiSubject(comicId, rawTitle) {
+    const cacheKey = `bgm_map_${comicId}`;
+    const cached = this.loadData(cacheKey);
+    const now = Date.now();
+    if (cached && typeof cached === "object" && cached.query === rawTitle) {
+      if (cached.id) return cached;
+      if (now - Number(cached.checkedAt || 0) < 7 * 24 * 60 * 60 * 1000) return null;
+    }
+    if (!rawTitle) return null;
+    const stripped = rawTitle.replace(/[\(（\[【].*?[\)）\]】]/g, "").trim() || rawTitle;
+    const queryNorm = this.normalizeTitleForMatch(rawTitle);
+    const searchCandidates = async (filter) => {
+      const res = await Network.post(
+        "https://api.bgm.tv/v0/search/subjects",
+        {
+          "Content-Type": "application/json",
+          "User-Agent": "yanyi05/venera-sources (baozi-source)",
+        },
+        JSON.stringify({ keyword: stripped, sort: "match", filter })
+      );
+      if (Number(res.status) !== 200) {
+        throw `Bangumi 搜索失败 (HTTP ${res.status})`;
+      }
+      let json;
+      try {
+        json = JSON.parse(res.body);
+      } catch (_) {
+        throw "Bangumi 搜索返回的不是有效的 JSON";
+      }
+      return (Array.isArray(json.data) ? json.data : []).filter((item) => {
+        if (!item || !item.id) return false;
+        const tags = Array.isArray(item.meta_tags) ? item.meta_tags : [];
+        // 国漫主条目常无 meta_tags，优先信任 platform === "漫画" 以排除小说条目。
+        return item.platform === "漫画" || (item.platform !== "小说" && tags.includes("漫画"));
+      });
+    };
+    const pickBest = (list) => {
+      const exact = list.filter((item) => {
+        const cn = this.normalizeTitleForMatch(item.name_cn);
+        const jp = this.normalizeTitleForMatch(item.name);
+        return (cn && cn === queryNorm) || (jp && jp === queryNorm);
+      });
+      if (exact.length > 0) {
+        exact.sort((a, b) => Number((b.rating && b.rating.total) || 0) - Number((a.rating && a.rating.total) || 0));
+        return exact[0];
+      }
+      if (list.length === 0 || !queryNorm) return null;
+      // 兼容简繁字形差异（如「鬼滅之刃」→「鬼灭之刃」「咒術迴戰」→「咒术回战」「鏈鋸人」→「链锯人」）：
+      // 仅在高热度漫画条目中按长度接近度与字面重合度筛选，避免误配冷门同关键词作品或外传。
+      const overlap = (a, b) => {
+        if (!a || !b) return 0;
+        const setB = new Set(b);
+        let hit = 0;
+        for (const ch of new Set(a)) if (setB.has(ch)) hit++;
+        return hit / Math.max(a.length, b.length);
+      };
+      const scored = list
+        .map((item, idx) => {
+          const cn = this.normalizeTitleForMatch(item.name_cn);
+          const jp = this.normalizeTitleForMatch(item.name);
+          const total = Number((item.rating && item.rating.total) || 0);
+          const score = Math.max(overlap(queryNorm, cn), overlap(queryNorm, jp));
+          const lenDiff = cn ? Math.abs(cn.length - queryNorm.length) : 99;
+          return { item, idx, total, score, lenDiff };
+        })
+        .filter((x) => x.total >= 50 && (
+          x.score >= 0.5 ||
+          (x.idx === 0 && x.total >= 100 && x.lenDiff <= 1 && x.score >= 0.3) ||
+          (x.total >= 300 && x.lenDiff === 0 && x.score >= 0.25)
+        ));
+      scored.sort((a, b) => (b.score >= 0.5) - (a.score >= 0.5) || a.lenDiff - b.lenDiff || b.total - a.total);
+      return scored.length > 0 ? scored[0].item : null;
+    };
+    // 先带「漫画」标签避免小说占满前排；若未命中（如部分国漫主条目缺标签），再回退仅限书籍并按 platform 过滤。
+    let picked = pickBest(await searchCandidates({ type: [1], meta_tags: ["漫画"] }));
+    if (!picked) {
+      picked = pickBest(await searchCandidates({ type: [1] }));
+    }
+    const record = picked
+      ? {
+          id: picked.id,
+          name: picked.name || "",
+          name_cn: picked.name_cn || "",
+          score: picked.rating && Number(picked.rating.score) > 0 ? Number(picked.rating.score) : 0,
+          total: picked.rating ? Number(picked.rating.total) || 0 : 0,
+          query: rawTitle,
+          checkedAt: now,
+        }
+      : { id: null, query: rawTitle, checkedAt: now };
+    this.saveData(cacheKey, record);
+    return picked ? record : null;
+  }
 }
 
 /** Source-owned heuristic. Runs inside modifyImage without source-instance access. */
