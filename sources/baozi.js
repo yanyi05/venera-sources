@@ -6,7 +6,7 @@ class BaozimhWww extends ComicSource {
   // 保留已有 key，更新后继续使用原来的历史、收藏和设置
   key = "baozi";
 
-  version = "1.8.0";
+  version = "1.8.1";
 
   minAppVersion = "1.6.0";
 
@@ -70,7 +70,7 @@ class BaozimhWww extends ComicSource {
       default: "/w640",
     },
     banner_cleanup: {
-      title: "自动移除图片内横幅（实验，需阅读器通用裁切接口）",
+      title: "自动移除图片内横幅（已停用，避免 iOS 发热/耗电）",
       type: "switch",
       default: false,
     },
@@ -308,12 +308,7 @@ class BaozimhWww extends ComicSource {
     if (this.isBaoziImageHost(target.host)) headers.Referer = this.baseUrl + "/";
 
     const config = { url: target.url };
-    // Source owns detection and its switch. Reader only supplies pixel/crop APIs.
-    const cleanup = this.loadSetting("banner_cleanup") ?? false;
-    if ((cleanup === true || cleanup === "true") && this.isBaoziImageHost(target.host)) {
-      config.modifyImage = "function modifyImage(image) { return (" +
-        baoziBannerCleanup.toString() + ")(image); }";
-    }
+    // 已按用户要求停用自动横幅裁切脚本：旧版在 iOS 上会触发 QuickJS 逐像素跨桥导致严重发热和写盘。
     if (Object.keys(headers).length > 0) config.headers = headers;
     if (index + 1 < candidates.length) {
       config.onLoadFailed = () => {
