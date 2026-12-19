@@ -6,7 +6,7 @@ class BaozimhWww extends ComicSource {
   // 保留已有 key，更新后继续使用原来的历史、收藏和设置
   key = "baozi";
 
-  version = "1.7.0";
+  version = "1.8.0";
 
   minAppVersion = "1.6.0";
 
@@ -76,6 +76,11 @@ class BaozimhWww extends ComicSource {
     },
     bangumi_comments: {
       title: "显示 Bangumi 同名漫画短评（只读，跨站匹配）",
+      type: "switch",
+      default: true,
+    },
+    chapter_comments: {
+      title: "显示漫画人跨站每话短评（只读，按章节匹配）",
       type: "switch",
       default: true,
     },
@@ -985,6 +990,10 @@ class BaozimhWww extends ComicSource {
           }
         }
 
+        if (chapterCount > 0 || title) {
+          this.saveComicMetaForChapters(id, title, author, chapters);
+        }
+
         return new ComicDetails({
           title: title,
           cover: cover,
@@ -1074,6 +1083,83 @@ class BaozimhWww extends ComicSource {
         }));
       }
       return { comments: comments, maxPage: maxPage };
+    },
+
+    loadChapterComments: async (comicId, epId, page, replyTo) => {
+      const enabled = this.loadSetting("chapter_comments");
+      if (enabled === false || enabled === "false") {
+        return { comments: [], maxPage: 1 };
+      }
+      const pageNum = Math.max(1, Number(page) || 1);
+      if (replyTo) {
+        const parts = String(replyTo).split("//");
+        const targetId = parts[0];
+        const sourcePage = Math.max(1, parseInt(parts[1], 10) || 1);
+        const cid = parts[2];
+        if (!targetId || !cid) return { comments: [], maxPage: 1 };
+        const rawList = await this.fetchManhuarenChapterComments(cid, sourcePage);
+        const target = rawList.find((item) => item && String(item.Id) === targetId);
+        const replies = target && Array.isArray(target.ToPostShowDataItems)
+          ? target.ToPostShowDataItems
+          : [];
+        return {
+          comments: replies.map((item) => this.formatManhuarenComment(item, cid, sourcePage, false)).filter(Boolean),
+          maxPage: 1,
+        };
+      }
+
+      const meta = this.loadData(`mhr_meta_${comicId}`);
+      const rawTitle = meta && typeof meta === "object" ? String(meta.title || "").trim() : "";
+      const epTitle = meta && meta.eps && meta.eps[epId] ? String(meta.eps[epId]).trim() : "";
+      if (!rawTitle || !epTitle) {
+        if (pageNum > 1) return { comments: [], maxPage: 1 };
+        return {
+          comments: [this.makeComment("漫画人每话短评（只读）", "请先重新打开一次漫画详情页，以便按标题和话数匹配每话评论。")],
+          maxPage: 1,
+        };
+      }
+
+      const matchedComic = await this.resolveManhuarenComic(comicId, rawTitle);
+      if (!matchedComic) {
+        if (pageNum > 1) return { comments: [], maxPage: 1 };
+        return {
+          comments: [this.makeComment("漫画人每话短评（只读）", `未在漫画人匹配到可靠的同名漫画「${rawTitle}」，暂不展示每话评论。`)],
+          maxPage: 1,
+        };
+      }
+
+      const chapters = await this.fetchManhuarenChapters(matchedComic.slug);
+      const matchedChapter = this.matchManhuarenChapter(epTitle, chapters);
+      if (!matchedChapter) {
+        if (pageNum > 1) return { comments: [], maxPage: 1 };
+        return {
+          comments: [this.makeComment(
+            "漫画人每话短评（只读）",
+            `已在漫画人找到「${matchedComic.title}」，但未匹配到「${epTitle}」对应章节。`,
+            { link: `https://www.manhuaren.com${matchedComic.slug}` }
+          )],
+          maxPage: 1,
+        };
+      }
+
+      const rawList = await this.fetchManhuarenChapterComments(matchedChapter.cid, pageNum);
+      const comments = [];
+      if (pageNum === 1) {
+        comments.push(this.makeComment(
+          "漫画人每话短评（只读）",
+          `来自漫画人「${matchedComic.title} · ${matchedChapter.title}」的章节评论（只读，不支持站内发评）`,
+          { link: `https://www.manhuaren.com/showcomment/?cid=${matchedChapter.cid}` }
+        ));
+      }
+      for (const item of rawList) {
+        const formatted = this.formatManhuarenComment(item, matchedChapter.cid, pageNum, true);
+        if (formatted) comments.push(formatted);
+      }
+      if (pageNum === 1 && rawList.length === 0) {
+        comments.push(this.makeComment("漫画人每话短评（只读）", "本话在漫画人暂时还没有评论。"));
+      }
+      // 漫画人接口服务端按每页最多 10 条返回，少于 10 条即可结束翻页。
+      return { comments: comments, maxPage: rawList.length < 10 ? pageNum : null };
     },
 
     loadEp: async (comicId, epId) => {
@@ -1191,7 +1277,228 @@ class BaozimhWww extends ComicSource {
       userName: userName,
       avatar: opts.avatar ?? null,
       time: opts.time ?? null,
+      replyCount: opts.replyCount ?? null,
       content: content,
+    });
+  }
+
+  saveComicMetaForChapters(comicId, title, author, chapters) {
+    try {
+      const key = `mhr_meta_${comicId}`;
+      this.saveData(key, { title: title || "", author: author || "", eps: chapters || {} });
+      const idxRaw = this.loadData("mhr_meta_keys");
+      const keys = Array.isArray(idxRaw) ? idxRaw.filter((k) => k && k !== comicId) : [];
+      keys.push(comicId);
+      while (keys.length > 40) {
+        const old = keys.shift();
+        if (typeof this.deleteData === "function") {
+          this.deleteData(`mhr_meta_${old}`);
+        }
+      }
+      this.saveData("mhr_meta_keys", keys);
+    } catch (_) {}
+  }
+
+  manhuarenHeaders(referer) {
+    return {
+      "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+      Referer: referer || "https://www.manhuaren.com/",
+      "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    };
+  }
+
+  async resolveManhuarenComic(comicId, rawTitle) {
+    const cacheKey = `mhr_map_${comicId}`;
+    const cached = this.loadData(cacheKey);
+    const now = Date.now();
+    if (cached && typeof cached === "object" && cached.query === rawTitle) {
+      if (cached.slug) return cached;
+      if (now - Number(cached.checkedAt || 0) < 7 * 24 * 60 * 60 * 1000) return null;
+    }
+    const candidates = [];
+    const pushCandidate = (value) => {
+      const cleaned = String(value || "").replace(/[\(（\[【].*?[\)）\]】]/g, "").trim();
+      if (cleaned && !candidates.includes(cleaned)) candidates.push(cleaned);
+    };
+    let bgmAsciiSlug = "";
+    // 复用 Bangumi 映射获取官方简体译名与原名，解决包子繁体标题（如「咒術迴戰」「鬼滅之刃」「海賊王」）的跨站匹配。
+    try {
+      const bgm = await this.resolveBangumiSubject(comicId, rawTitle);
+      if (bgm) {
+        pushCandidate(bgm.name_cn);
+        pushCandidate(bgm.name);
+        const ascii = String(bgm.name || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+        if (ascii.length >= 5 && !/[\u4e00-\u9fff]/.test(String(bgm.name || ""))) {
+          bgmAsciiSlug = ascii;
+        }
+      }
+    } catch (_) {}
+    pushCandidate(rawTitle);
+    const targetNorms = new Set(candidates.map((c) => this.normalizeTitleForMatch(c)).filter(Boolean));
+    const slugRe = bgmAsciiSlug ? new RegExp(`-${bgmAsciiSlug}/?$`, "i") : null;
+
+    let anyHttp200 = false;
+    let lastError = null;
+    for (const q of candidates) {
+      const url = `https://www.manhuaren.com/search?title=${encodeURIComponent(q)}&language=1&page=1`;
+      let res;
+      try {
+        res = await Network.get(url, this.manhuarenHeaders("https://www.manhuaren.com/"));
+      } catch (e) {
+        lastError = e;
+        continue;
+      }
+      if (Number(res.status) !== 200 || !res.body) continue;
+      anyHttp200 = true;
+      const hit = this.withDoc(res.body, (doc) => {
+        const items = doc.querySelectorAll('div.book-list-info > a[href^="/manhua-"]').map((a) => ({
+          slug: String(a.attributes?.["href"] || "").trim(),
+          title: String(a.querySelector("p.book-list-info-title")?.text || "").trim(),
+        })).filter((x) => x.slug && x.title);
+        for (const item of items) {
+          if (targetNorms.has(this.normalizeTitleForMatch(item.title))) return item;
+        }
+        if (slugRe) {
+          for (const item of items) {
+            if (slugRe.test(item.slug)) return item;
+          }
+        }
+        return null;
+      });
+      if (hit) {
+        const record = { slug: hit.slug, title: hit.title, query: rawTitle, checkedAt: now };
+        this.saveData(cacheKey, record);
+        return record;
+      }
+    }
+    if (!anyHttp200 && lastError) {
+      throw `漫画人搜索连接失败: ${String(lastError)}`;
+    }
+    if (anyHttp200) {
+      this.saveData(cacheKey, { slug: null, query: rawTitle, checkedAt: now });
+    }
+    return null;
+  }
+
+  async fetchManhuarenChapters(slug) {
+    if (!this._mhrChapterCache) this._mhrChapterCache = new Map();
+    const cached = this._mhrChapterCache.get(slug);
+    if (cached && Date.now() - cached.at < 30 * 60 * 1000) return cached.list;
+    const url = `https://www.manhuaren.com${slug}`;
+    const res = await Network.get(url, this.manhuarenHeaders("https://www.manhuaren.com/"));
+    if (Number(res.status) !== 200) {
+      throw `漫画人章节页请求失败 (HTTP ${res.status})`;
+    }
+    const list = this.withDoc(res.body, (doc) => {
+      const seen = new Set();
+      const out = [];
+      for (const a of doc.querySelectorAll("a.chapteritem")) {
+        const href = String(a.attributes?.["href"] || "");
+        const m = href.match(/\/m(\d+)\/?$/);
+        if (!m || seen.has(m[1])) continue;
+        const title = String(a.text || a.attributes?.["title"] || "").trim();
+        if (!title) continue;
+        seen.add(m[1]);
+        out.push({ cid: m[1], title: title });
+      }
+      return out;
+    });
+    if (this._mhrChapterCache.size >= 8) {
+      const oldest = this._mhrChapterCache.keys().next().value;
+      this._mhrChapterCache.delete(oldest);
+    }
+    this._mhrChapterCache.set(slug, { at: Date.now(), list: list });
+    return list;
+  }
+
+  normalizeChapterForMatch(text) {
+    return String(text || "")
+      .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+      .toLowerCase()
+      .replace(/外傳/g, "外传")
+      .replace(/附錄/g, "附录")
+      .replace(/單行本/g, "单行本")
+      .replace(/特別篇/g, "特别篇")
+      .replace(/預告/g, "预告")
+      .replace(/後記/g, "后记")
+      .replace(/最終/g, "最终")
+      .replace(/[話回章]/g, "话")
+      .replace(/[\s\-_:：·・、，,。.!！?？~～"'`’‘”“()（）\[\]【】]+/g, "")
+      .replace(/(^|[^\d.])0+(\d)/g, "$1$2")
+      .trim();
+  }
+
+  extractChapterKey(text) {
+    const raw = String(text || "")
+      .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+      .trim();
+    if (!raw) return null;
+    if (/番外/.test(raw)) {
+      const m = raw.match(/番外\s*0*(\d+(?:\.\d+)?)/);
+      return m ? `extra:${Number(m[1])}` : null;
+    }
+    if (/外[传傳]|附[录錄]|单行本|單行本|特别篇|特別篇|[预預]告|后[记記]|卷|\bsp\b|extra|omake|bonus/i.test(raw)) {
+      return null;
+    }
+    const m = raw.match(/^第?\s*0*(\d+(?:\.\d+)?)\s*[话話回章]?(?=$|[\s:：\-_（(【\[])/i);
+    return m ? `main:${Number(m[1])}` : null;
+  }
+
+  matchManhuarenChapter(epTitle, chapters) {
+    if (!epTitle || !Array.isArray(chapters) || chapters.length === 0) return null;
+    const targetNorm = this.normalizeChapterForMatch(epTitle);
+    if (targetNorm) {
+      const exact = chapters.find((ch) => this.normalizeChapterForMatch(ch.title) === targetNorm);
+      if (exact) return exact;
+    }
+    const targetKey = this.extractChapterKey(epTitle);
+    if (targetKey) {
+      const byNum = chapters.find((ch) => this.extractChapterKey(ch.title) === targetKey);
+      if (byNum) return byNum;
+    }
+    return null;
+  }
+
+  async fetchManhuarenChapterComments(cid, pageNum) {
+    const url = `https://www.manhuaren.com/showcomment/pagerdata.ashx?d=${Date.now()}&pageindex=${pageNum}&pagesize=20&cid=${cid}&t=9`;
+    const res = await Network.get(url, {
+      ...this.manhuarenHeaders(`https://www.manhuaren.com/showcomment/?cid=${cid}`),
+      "X-Requested-With": "XMLHttpRequest",
+      Accept: "application/json, text/javascript, */*; q=0.01",
+    });
+    if (Number(res.status) !== 200) {
+      throw `漫画人每话短评请求失败 (HTTP ${res.status})`;
+    }
+    let json;
+    try {
+      json = JSON.parse(res.body);
+    } catch (_) {
+      throw "漫画人评论接口返回的不是有效 JSON";
+    }
+    return Array.isArray(json) ? json : [];
+  }
+
+  formatManhuarenComment(item, cid, pageNum, allowReplies) {
+    if (!item || typeof item !== "object") return null;
+    const body = String(item.PostContent || "").trim();
+    if (!body) return null;
+    const userName = String(item.Poster || "漫画人用户");
+    const avatarRaw = item.HeadUrl;
+    const avatar = typeof avatarRaw === "string" && /^https?:\/\//i.test(avatarRaw) ? avatarRaw : null;
+    const likes = Number(item.PraiseCount || item.Support || 0);
+    const time = [
+      String(item.PostTime || "").trim(),
+      likes > 0 ? `👍 ${likes}` : "",
+    ].filter(Boolean).join(" · ") || null;
+    const replies = allowReplies && Array.isArray(item.ToPostShowDataItems)
+      ? item.ToPostShowDataItems
+      : [];
+    const id = allowReplies && item.Id != null ? `${item.Id}//${pageNum}//${cid}` : (item.Id != null ? String(item.Id) : null);
+    return this.makeComment(userName, body, {
+      id: id,
+      avatar: avatar,
+      time: time,
+      replyCount: allowReplies ? replies.length : null,
     });
   }
 
