@@ -6,7 +6,7 @@ class BaozimhWww extends ComicSource {
   // 保留已有 key，更新后继续使用原来的历史、收藏和设置
   key = "baozi";
 
-  version = "1.8.1";
+  version = "1.8.2";
 
   minAppVersion = "1.6.0";
 
@@ -55,10 +55,10 @@ class BaozimhWww extends ComicSource {
       default: "",
     },
     user_agent: {
-      title: "User-Agent (默认固定，可修改)",
+      title: "User-Agent (留空按设备自动适配，可手动覆盖)",
       type: "input",
       validator: null,
-      default: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
+      default: "",
     },
     image_quality: {
       title: "图片质量",
@@ -222,6 +222,38 @@ class BaozimhWww extends ComicSource {
     return `站点返回 HTTP ${status}`;
   }
 
+  effectiveUserAgent() {
+    const legacyWinDefault = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
+    const raw = String(this.loadSetting("user_agent") || "").replace(/[\r\n]+/g, "").trim().replace(/^user-agent:\s*/i, "");
+    let platform = "";
+    try {
+      platform = typeof APP !== "undefined" && APP.platform ? String(APP.platform).toLowerCase() : "";
+    } catch (_) {}
+    if (raw && !(platform === "ios" && raw === legacyWinDefault)) {
+      return raw;
+    }
+    if (platform === "ios") {
+      // shortcut: VeneraNext SourceWebLoginPage does not expose WKWebView's exact iOS minor UA to JS yet; upgrade when host persists WebView UA.
+      return "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+    }
+    return legacyWinDefault;
+  }
+
+  webviewCookiesFor(url) {
+    const seen = new Map();
+    for (const target of [url, "https://www.baozimh.com/"]) {
+      if (!target) continue;
+      let list = [];
+      try { list = Network.getCookies(target) || []; } catch (_) {}
+      for (const item of list) {
+        if (item && item.name && item.value != null && !seen.has(item.name)) {
+          seen.set(item.name, item);
+        }
+      }
+    }
+    return Array.from(seen.values());
+  }
+
   /** 手动 Cookie 只发往包子站点；图片 CDN 请求仅按需带 UA 与 Referer。 */
   siteHeaders(url, options = {}) {
     const h = {};
@@ -239,7 +271,7 @@ class BaozimhWww extends ComicSource {
     const primaryFallback = clean(this.loadData("login_cookie"));
     const manualFallback = clean(this.loadSetting("cookie")).replace(/^cookie:\s*/i, "");
     const fallbackCookie = primaryFallback || manualFallback;
-    const ua = clean(this.loadSetting("user_agent") || this.settings.user_agent.default).replace(/^user-agent:\s*/i, "");
+    const ua = this.effectiveUserAgent();
     if (pageHost && !options.forImage && options.cookieMode !== "none" && !hasWebviewCookies && fallbackCookie) {
       h.Cookie = fallbackCookie;
     }
@@ -383,6 +415,14 @@ class BaozimhWww extends ComicSource {
           log("error", "baozimh_www v" + this.version,
             `CHALLENGE url=${targetUrl} status=${res.status} contentType=${contentType} cookieNames=[${cookieNames}]`);
         } catch (e) {}
+        // WebView 验证固定在 www.baozimh.com，切换到 cn/tw 遇验证时自动回退到 www 尝试复用验证 Cookie。
+        if (this.requestHost(targetUrl) !== "www.baozimh.com") {
+          const wwwIndex = urls.findIndex((u, idx) => idx > i && this.requestHost(u) === "www.baozimh.com");
+          if (wwwIndex > i) {
+            i = wwwIndex - 1;
+            continue;
+          }
+        }
         throw this.challengeMessage;
       }
       if (res.status === 200) return res;
@@ -413,7 +453,7 @@ class BaozimhWww extends ComicSource {
   /** WebView 验证成功后保存站点 Cookie 作为备用；原生 WebView Cookie jar 仍是首选。 */
   logWebviewCookieState() {
     try {
-      const cookies = Network.getCookies(this.baseUrl) || [];
+      const cookies = this.webviewCookiesFor(this.baseUrl);
       const names = cookies.map((item) => item && item.name).filter(Boolean);
       const usable = cookies.filter((item) => item && item.name && item.value != null &&
         !/^_(?:ga|gid|gat)(?:_|$)/i.test(item.name));
@@ -484,26 +524,36 @@ class BaozimhWww extends ComicSource {
         if (t.includes("验证通过") || t.includes("verified")) {
           return true;
         }
-        // 仍停留在验证入口页 / 验证中
-        if (/__gatekeeper_challenge\/start/.test(url)) {
+        // 仍停留在验证路径中
+        if (/\/__gatekeeper_challenge(?:\/|$)|\/cdn-cgi\//i.test(url)) {
           return false;
         }
         if (
+          !t ||
+          t === "www.baozimh.com" ||
+          t === "cn.baozimh.com" ||
+          t === "tw.baozimh.com" ||
           t.includes("just a moment") ||
           t.includes("attention required") ||
           t.includes("checking your browser") ||
+          t.includes("security check") ||
+          t.includes("human verification") ||
+          t.includes("cloudflare") ||
+          t.includes("gatekeeper") ||
+          t.includes("forbidden") ||
+          t.includes("403") ||
           t.includes("请稍候") ||
           t.includes("正在验证")
         ) {
           return false;
         }
-        // 回调可能在首页仍为空白/加载中的阶段触发。不能仅凭离开验证 URL
-        // 就宣告成功，否则应用会提前保存尚未完成验证的 Cookie。
-        // 等到站点页面有非空、非挑战标题后再让应用保存 WebView Cookie。
-        if (!t) {
-          return false;
-        }
-        return true;
+        // 仅当页面标题明确显示包子站点正文或验证通过时才关闭 WebView，避免 403 JSON 或空白过渡页误触发。
+        return (
+          t.includes("包子") ||
+          t.includes("baozi") ||
+          t.includes("漫画") ||
+          t.includes("漫畫")
+        );
       },
       onLoginSuccess: () => this.logWebviewCookieState(),
     },
@@ -632,6 +682,45 @@ class BaozimhWww extends ComicSource {
     });
   }
 
+  async loadExploreFallbackFromApi() {
+    const fetchPart = async (title, param, region) => {
+      const url =
+        `${this.baseUrl}/api/bzmhq/amp_comic_list?type=all` +
+        `&region=${region}&state=all&filter=%2a&page=1&limit=18` +
+        `&language=${this.lang}&__amp_source_origin=${encodeURIComponent(this.baseUrl)}`;
+      const res = await this.request(url);
+      let json;
+      try {
+        json = JSON.parse(res.body);
+      } catch (_) {
+        return null;
+      }
+      const comics = (json.items || []).map((e) => this.parseJsonComic(e));
+      if (comics.length === 0) return null;
+      return {
+        title,
+        comics,
+        viewMore: {
+          page: "category",
+          attributes: { category: title, param },
+        },
+      };
+    };
+    const parts = [];
+    for (const [title, param, region] of [
+      ["热门漫画", "__home_hot", "all"],
+      ["推荐国漫", "__home_cn", "cn"],
+    ]) {
+      try {
+        const part = await fetchPart(title, param, region);
+        if (part) parts.push(part);
+      } catch (e) {
+        try { log("warning", "baozimh_www explore api fallback", `${title} 失败: ${String(e)}`); } catch (_) {}
+      }
+    }
+    return parts;
+  }
+
   // ---------------------------------------------------------------------------
   // 探索页
   // ---------------------------------------------------------------------------
@@ -641,8 +730,8 @@ class BaozimhWww extends ComicSource {
       type: "multiPartPage",
       load: async () => {
         const res = await this.request(this.baseUrl);
-        return this.withDoc(res.body, (document) => {
-          const result = [];
+        const result = this.withDoc(res.body, (document) => {
+          const out = [];
           try {
             const first = document.querySelector("div.comics-card");
             log(
@@ -672,11 +761,33 @@ class BaozimhWww extends ComicSource {
                   attributes: { category: "推荐国漫", param: "__home_cn" },
                 };
               }
-              result.push({ title: title, comics: comics, ...(viewMore ? { viewMore } : {}) });
+              out.push({ title: title, comics: comics, ...(viewMore ? { viewMore } : {}) });
             }
           }
-          return result;
+          if (out.length === 0) {
+            const looseCards = document
+              .querySelectorAll("div.comics-card")
+              .map((e) => this.parseComic(e))
+              .filter((c) => c && c.id && c.title);
+            if (looseCards.length > 0) {
+              out.push({ title: "推荐漫画", comics: looseCards });
+            }
+          }
+          return out;
         });
+        if (result.length > 0) return result;
+        const apiParts = await this.loadExploreFallbackFromApi();
+        if (apiParts.length > 0) return apiParts;
+        const titleMatch = String(res.body || "").match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+        const pageTitle = titleMatch ? titleMatch[1].replace(/\s+/g, " ").trim() : "无";
+        try {
+          log(
+            "error",
+            "baozimh_www v" + this.version,
+            `explore 解析为空 url=${this.baseUrl} len=${(res.body || "").length} title=${pageTitle} head=${String(res.body || "").replace(/\s+/g, " ").slice(0, 300)}`
+          );
+        } catch (_) {}
+        throw `探索页未解析到漫画列表 (页面标题: ${pageTitle}, 长度 ${(res.body || "").length})；请点“网站验证”重新完成验证，或到设置查看日志。`;
       },
     },
   ];

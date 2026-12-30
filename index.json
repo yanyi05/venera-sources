@@ -2,8 +2,8 @@
   {
     "name": "包子漫画 (yyya)",
     "key": "baozi",
-    "version": "1.8.1",
+    "version": "1.8.2",
     "fileName": "sources/baozi.js",
-    "description": "包子漫画漫画源（停用高耗电自动横幅裁切，保留 CDN 修复、缩略图恢复及跨站短评/每话短评）"
+    "description": "包子漫画漫画源（修复 iOS UA 适配、探索页黑屏兜底、跨域名 Cookie 与验证页误判，保留 CDN/缩略图修复及跨站短评）"
   }
 ]
